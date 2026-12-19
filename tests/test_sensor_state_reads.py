@@ -14,6 +14,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -141,6 +142,7 @@ def _load_sensor_reads():
         "EntityCategory": SimpleNamespace(DIAGNOSTIC="diagnostic"),
         "_PROCESS_PHASE_OPTIONS": [],
         "datetime": datetime,
+        "monotonic": monotonic,
         "timedelta": timedelta,
         "timezone": timezone,
         "fields": dataclasses.fields,
@@ -1478,3 +1480,146 @@ def test_failed_rest_refresh_pauses_mqtt_before_raising(error):
         asyncio.run(coordinator._async_update_data())
     coordinator.realtime.async_set_online_devices.assert_awaited_once_with(set())
     assert coordinator.last_rest_poll == polled_at
+
+
+@pytest.mark.parametrize('class_name', [
+    'CraftRequiredActionSensor', 'CraftUserActionRequiredSensor',
+    'CraftNextActionDateTimeSensor', 'KegRequiredActionSensor',
+    'KegActionRequiredSensor', 'KegNextActionDateTimeSensor',
+])
+def test_it001_publication_policy(class_name, monkeypatch):
+    serial = 'example-device'
+    deadline = datetime(2026, 12, 19, 10, 56, 0, 544000, tzinfo=timezone.utc)
+    rest = dict(serial_number=serial, online=True, process_type=4,
+                active_session=100, user_action=0)
+    mqtt = SimpleNamespace(user_action=0, session_id=100,
+                           next_action_at=deadline, seconds_until_next_action=3600)
+    coordinator = _coordinator({'fermenting': [rest]}, telemetry={serial: mqtt})
+    coordinator._session_created_by_id[100] = deadline - timedelta(days=1)
+    entity = _entity(class_name, coordinator, serial, 'fermenting')
+    entity._cached_value = None
+    unsubscribe = Mock()
+    coordinator.async_add_listener = Mock(return_value=unsubscribe)
+    entity.async_on_remove = Mock()
+    entity.async_write_ha_state = Mock()
+    clock = [0.0]
+    monkeypatch.setitem(sensor._ActionDiagnosticsMixin.extra_state_attributes.fget.__globals__,
+                        'monotonic', lambda: clock[0])
+    asyncio.run(entity.async_added_to_hass())
+    entity.async_on_remove.assert_called_once_with(unsubscribe)
+    callback = coordinator.async_add_listener.call_args.args[0]
+    callback()
+    assert entity.async_write_ha_state.call_count == 1
+    callback()
+    assert entity.async_write_ha_state.call_count == 1
+    clock[0] = 6
+    mqtt.next_action_at += timedelta(seconds=6)
+    callback()
+    assert entity.async_write_ha_state.call_count == 1
+    assert entity.extra_state_attributes['mqtt_next_action_at'] == mqtt.next_action_at
+    clock[0] = 12
+    mqtt.seconds_until_next_action -= 6
+    callback()
+    assert entity.async_write_ha_state.call_count == 1
+    clock[0] = 59
+    callback()
+    assert entity.async_write_ha_state.call_count == 1
+    clock[0] = 60
+    callback()
+    assert entity.async_write_ha_state.call_count == 2
+    clock[0] = 61
+    callback()
+    assert entity.async_write_ha_state.call_count == 2
+    mqtt.next_action_at += timedelta(minutes=1)
+    callback()
+    assert entity.async_write_ha_state.call_count == 3
+    mqtt.seconds_until_next_action = 0
+    callback()
+    assert entity.async_write_ha_state.call_count == 4
+    rest['user_action'] = 30
+    callback()
+    assert entity.async_write_ha_state.call_count == 5
+    rest['user_action'] = 0
+    callback()
+    assert entity.async_write_ha_state.call_count == 6
+    coordinator._session_created_by_id[101] = deadline - timedelta(days=1)
+    rest['active_session'] = 101
+    callback()
+    assert entity.async_write_ha_state.call_count == 7
+    rest['online'] = False
+    callback()
+    assert entity.async_write_ha_state.call_count == 8
+    rest['online'] = True
+    callback()
+    assert entity.async_write_ha_state.call_count == 9
+
+
+@pytest.mark.parametrize('class_name', [
+    'CraftSensorCurrentTemperatureSensor', 'KegCurrentTemperatureSensor',
+    'CraftTempControlPowerSensor', 'KegTempControlPowerSensor',
+    'CraftPeltierFanPowerSensor', 'KegPeltierFanPowerSensor',
+])
+def test_it001_unaffected_sensor_subscription(class_name):
+    coordinator = _coordinator({})
+    entity = _entity(class_name, coordinator, 'example-device', 'serving')
+    unsubscribe = Mock()
+    coordinator.async_add_listener = Mock(return_value=unsubscribe)
+    entity.async_on_remove = Mock()
+    entity.async_write_ha_state = Mock()
+    asyncio.run(entity.async_added_to_hass())
+    coordinator.async_add_listener.assert_called_once_with(entity.async_write_ha_state)
+    entity.async_on_remove.assert_called_once_with(unsubscribe)
+    callback = coordinator.async_add_listener.call_args.args[0]
+    callback()
+    callback()
+    assert entity.async_write_ha_state.call_count == 2
+
+
+@pytest.mark.parametrize('class_name', [
+    'CraftRequiredActionSensor', 'CraftUserActionRequiredSensor',
+    'CraftNextActionDateTimeSensor', 'KegRequiredActionSensor',
+    'KegActionRequiredSensor', 'KegNextActionDateTimeSensor',
+])
+def test_it001_conflict_deadline_and_unsubscribe(class_name, monkeypatch):
+    serial = 'example-device'
+    deadline = datetime(2026, 12, 19, 10, 56, 0, 544000, tzinfo=timezone.utc)
+    rest = dict(serial_number=serial, online=True, process_type=4,
+                active_session=100, user_action=30)
+    mqtt = SimpleNamespace(user_action=0, session_id=100,
+                           next_action_at=deadline, seconds_until_next_action=3600)
+    coordinator = _coordinator({'fermenting': [rest]}, telemetry={serial: mqtt})
+    coordinator._session_created_by_id[100] = deadline - timedelta(days=1)
+    entity = _entity(class_name, coordinator, serial, 'fermenting')
+    entity._cached_value = None
+    listeners = []
+    removals = []
+    def subscribe(callback):
+        listeners.append(callback)
+        return lambda: listeners.remove(callback)
+    coordinator.async_add_listener = subscribe
+    entity.async_on_remove = removals.append
+    entity.async_write_ha_state = Mock()
+    monkeypatch.setitem(sensor._ActionDiagnosticsMixin.extra_state_attributes.fget.__globals__,
+                        'monotonic', lambda: 0.0)
+    asyncio.run(entity.async_added_to_hass())
+    def notify():
+        for callback in list(listeners):
+            callback()
+    notify()
+    assert entity.extra_state_attributes['action_conflict'] is True
+    initial = entity.native_value
+    mqtt.user_action = 30
+    assert entity.extra_state_attributes['action_conflict'] is False
+    assert entity.native_value == initial
+    notify()
+    assert entity.async_write_ha_state.call_count == 2
+    mqtt.next_action_at += timedelta(minutes=1)
+    if 'DateTime' in class_name:
+        assert entity.native_value != initial
+    notify()
+    assert entity.async_write_ha_state.call_count == 3
+    assert len(removals) == 1
+    removals[0]()
+    assert not listeners
+    notify()
+    assert entity.async_write_ha_state.call_count == 3
