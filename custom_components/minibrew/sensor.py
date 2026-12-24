@@ -1,6 +1,7 @@
 import logging
 from dataclasses import fields, is_dataclass
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.helpers import entity_registry as er
@@ -625,6 +626,48 @@ class _ActionDiagnosticsMixin(_SourceDiagnosticsMixin):
     """Expose source disagreements without changing the reconciled state."""
 
     _source_field = "user_action"
+
+    _diagnostic_publish_interval = 60.0
+    _volatile_diagnostics = (
+        "rest_last_successful_poll", "rest_next_action_at",
+        "mqtt_next_action_at", "mqtt_seconds_until_next_action",
+    )
+
+    async def async_added_to_hass(self):
+        """Subscribe with entity-local diagnostic publication filtering."""
+        self._last_action_publication = None
+        self.async_on_remove(self.coordinator.async_add_listener(
+            self._async_publish_action_state
+        ))
+
+    def _async_publish_action_state(self):
+        """Publish meaningful changes immediately; coalesce diagnostics."""
+        now = monotonic()
+        available = self.available
+        device = self._get_latest_device() or {}
+        session = _session_id_from_device_dict(device)
+        attributes = self.extra_state_attributes
+        volatile = tuple(attributes.get(key) for key in self._volatile_diagnostics)
+        countdown = attributes.get("mqtt_seconds_until_next_action")
+        critical = (
+            available, self.native_value, session,
+            {key: value for key, value in attributes.items()
+             if key not in self._volatile_diagnostics},
+            tuple(value is None for value in volatile),
+            countdown == 0,
+            _next_action_state(attributes.get("rest_next_action_at")),
+            _next_action_state(attributes.get("mqtt_next_action_at")),
+        )
+        previous = self._last_action_publication
+        if previous is not None:
+            old_critical, old_volatile, published_at = previous
+            if critical == old_critical and (
+                volatile == old_volatile
+                or now - published_at < self._diagnostic_publish_interval
+            ):
+                return
+        self.async_write_ha_state()
+        self._last_action_publication = (critical, volatile, now)
 
     @property
     def extra_state_attributes(self):
