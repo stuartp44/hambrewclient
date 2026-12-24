@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1](https://github.com/stuartp44/hambrewclient/compare/v0.12.0...v0.12.1) (2026-12-24)
+
+
+### Fixed
+
+* reduce excessive action sensor state publications ([6afa825](https://github.com/stuartp44/hambrewclient/commit/6afa825b4ee8e09206ee685be546f45cf2fb8be4))
+* **sensor:** reduce excessive Recorder writes from action sensor diagnostics ([0f18830](https://github.com/stuartp44/hambrewclient/commit/0f18830683bb56fcbebf37c5766dd37b832bf04b))
+
 ## [0.12.0](https://github.com/stuartp44/hambrewclient/compare/v0.11.3...v0.12.0) (2026-11-24)
 
 
