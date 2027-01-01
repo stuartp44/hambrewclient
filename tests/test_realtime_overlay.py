@@ -713,3 +713,25 @@ if __name__ == "__main__":
                 failures += 1
                 print(f"FAIL {name}: {exc}")
     raise SystemExit(1 if failures else 0)
+
+
+def test_it002_automatic_craft_clears_stale_rest_action():
+    for p,s,ph in realtime._CRAFT_AUTOMATIC_CONTEXTS:
+        d={'user_action':32}
+        m=_telemetry(process_type=p,process_state=s,process_phase=ph,session_id=42,
+                     state_fields={2:[p],3:[s],8:[4]},user_action=None)
+        realtime.overlay_mqtt(d,m)
+        assert d['user_action']==0 and d['action_source']=='mqtt_process_state'
+
+
+def test_it002_automatic_craft_preserves_actual_action_and_uncertain_context():
+    for kw,include,expected in [({},True,0),({'user_action':67},True,67),
+        ({'user_action':999},True,999),({'process_state':101},True,32),
+        ({'process_phase':None},True,32),({'session_id':None},True,32),
+        ({'state_fields':{2:[1],3:[60],10:[b'x']}},True,32),
+        ({'state_fields':{}},True,32),({'decode_error':'bad'},True,32),({},False,32)]:
+        args=dict(process_type=1,process_state=60,process_phase=4,session_id=42,
+                  state_fields={2:[1],3:[60]},user_action=None)
+        args.update(kw);d={'user_action':32}
+        realtime.overlay_mqtt(d,_telemetry(**args),include_session=include)
+        assert d['user_action']==expected
