@@ -60,6 +60,31 @@ _PROCESS_STATE_ACTIONS = {
 }
 _AUTOMATIC_PROCESS_STATES = {0, 80, 90, 92, 94}
 
+# Observed automatic Craft states in IT-002. A positive wire action always
+# wins. Do not clear REST during setup, unknown states or terminal prompts.
+_CRAFT_AUTOMATIC_CONTEXTS = {
+    (1, 12, 1), (1, 14, 1), (1, 15, 1), (1, 18, 1),
+    (1, 24, 2), (1, 30, 2), (1, 31, 2), (1, 40, 2),
+    (1, 50, 3), (1, 51, 3), (1, 60, 4), (1, 65, 4),
+    (2, 103, 10), (2, 111, 10), (2, 112, 10),
+    (2, 113, 11), (2, 114, 11), (2, 116, 10),
+}
+
+
+def _craft_automatic_no_action(msg):
+    context = (getattr(msg, "process_type", None),
+               getattr(msg, "process_state", None),
+               getattr(msg, "process_phase", None))
+    # Require a decoded status, not merely a default/missing action attribute.
+    fields = getattr(msg, "state_fields", None)
+    return (context in _CRAFT_AUTOMATIC_CONTEXTS
+            and getattr(msg, "session_id", None) is not None
+            and not getattr(msg, "decode_error", None)
+            and getattr(msg, "user_action", None) is None
+            and isinstance(fields, dict) and 10 not in fields
+            and all(key in fields for key in (2, 3)))
+
+
 def _normalize_fingerprint_value(value, *, trim_to_minute=False):
     """Normalize values for stable change detection."""
     if isinstance(value, datetime):
@@ -110,7 +135,7 @@ def overlay_mqtt(device: dict, telemetry, *, include_session=True) -> None:
         elif process_state in _PROCESS_STATE_ACTIONS:
             device["user_action"] = _PROCESS_STATE_ACTIONS[process_state]
             device["action_source"] = "mqtt_process_state"
-        elif process_state in _AUTOMATIC_PROCESS_STATES:
+        elif process_state in _AUTOMATIC_PROCESS_STATES or _craft_automatic_no_action(telemetry):
             device["user_action"] = 0
             device["action_source"] = "mqtt_process_state"
         elif action == 0 and device.get("user_action") is None:
