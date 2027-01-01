@@ -713,3 +713,140 @@ if __name__ == "__main__":
                 failures += 1
                 print(f"FAIL {name}: {exc}")
     raise SystemExit(1 if failures else 0)
+
+
+def test_it002_automatic_craft_clears_stale_rest_action():
+    for p,s,ph in realtime._CRAFT_AUTOMATIC_CONTEXTS:
+        d={'user_action':32}
+        m=_telemetry(process_type=p,process_state=s,process_phase=ph,session_id=42,
+                     state_fields={2:[p],3:[s],8:[4]},user_action=None)
+        realtime.overlay_mqtt(d,m)
+        assert d['user_action']==0 and d['action_source']=='mqtt_process_state'
+
+
+def test_it002_automatic_craft_preserves_actual_action_and_uncertain_context():
+    for kw,include,expected in [({},True,0),({'user_action':67},True,67),
+        ({'user_action':999},True,999),({'process_state':101},True,32),
+        ({'process_phase':None},True,32),({'session_id':None},True,32),
+        ({'state_fields':{2:[1],3:[60],10:[b'x']}},True,32),
+        ({'state_fields':{}},True,32),({'decode_error':'bad'},True,32),({},False,32)]:
+        args=dict(process_type=1,process_state=60,process_phase=4,session_id=42,
+                  state_fields={2:[1],3:[60]},user_action=None)
+        args.update(kw);d={'user_action':32}
+        realtime.overlay_mqtt(d,_telemetry(**args),include_session=include)
+        assert d['user_action']==expected
+
+def test_it001b_suppressed_deadline_clears_rest_and_preserves_zero():
+    from datetime import timezone
+    deadline = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    device = {"process_estimate_remaining": deadline, "process_estimate_remaining_seconds": 50}
+    realtime.overlay_mqtt(device, _telemetry(session_id=42, process_state=92,
+        seconds_until_next_action=0, next_action_deadline_suppressed=True))
+    assert device["process_estimate_remaining"] is None
+    assert device["process_estimate_remaining_seconds"] == 0
+    assert device["_field_sources"]["process_estimate_remaining"] == "mqtt"
+    assert device["next_action_deadline_suppressed"] is True
+
+
+def test_it001b_suppression_respects_session_and_decode_guard():
+    deadline = datetime(2026, 12, 29)
+    for kwargs, include in [({"session_id":42},False), ({"session_id":None},True),
+                            ({"session_id":42,"decode_error":"invalid"},True)]:
+        device = {"process_estimate_remaining":deadline}
+        realtime.overlay_mqtt(device, _telemetry(next_action_deadline_suppressed=True,
+            **kwargs), include_session=include)
+        assert device["process_estimate_remaining"] == deadline
+        assert not device.get("next_action_deadline_suppressed")
+
+
+def test_it001b_unknown_deadline_is_not_suppression():
+    deadline = datetime(2026, 12, 29)
+    device = {"process_estimate_remaining":deadline}
+    realtime.overlay_mqtt(device,_telemetry(session_id=42,next_action_deadline_suppressed=False))
+    assert device["process_estimate_remaining"] == deadline
+
+
+def test_it001b_marker_change_notifies_even_if_deadline_is_none():
+    a = _telemetry(next_action_at=None,next_action_deadline_suppressed=False)
+    b = _telemetry(next_action_at=None,next_action_deadline_suppressed=True)
+    assert realtime._telemetry_fingerprint(a) != realtime._telemetry_fingerprint(b)
+    assert realtime._telemetry_fingerprint(b) == realtime._telemetry_fingerprint(b)
+
+
+def test_it001b_stale_telemetry_releases_suppression():
+    from datetime import timezone
+    from unittest.mock import patch
+    manager, _ = _manager_with_device()
+    received = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    manager._last_received["serial-1"] = received
+    manager._telemetry["serial-1"] = _telemetry(session_id=42, next_action_deadline_suppressed=True)
+    with patch.object(realtime,"datetime") as clock:
+        for age, expected in [(59,None),(60,received)]:
+            clock.now.return_value = received + timedelta(seconds=age)
+            device = {"process_estimate_remaining":received}
+            realtime.overlay_mqtt(device, manager.get_telemetry("serial-1"))
+            assert device["process_estimate_remaining"] == expected
+
+
+def test_craft_suppressed_deadline_status_is_session_scoped_and_fingerprinted():
+    deadline=datetime(2026,12,28,12,0).astimezone()
+    for status in ('action_required','estimate_uncertain','not_scheduled','deadline_not_provided'):
+        m=_telemetry(session_id=42,user_action=19,seconds_until_next_action=0,
+                     next_action_deadline_suppressed=True,next_action_deadline_status=status)
+        d={'user_action':0,'process_estimate_remaining':deadline}
+        realtime.overlay_mqtt(d,m,include_session=False)
+        assert d['process_estimate_remaining']==deadline
+        realtime.overlay_mqtt(d,m)
+        assert d['process_estimate_remaining'] is None
+        assert d['next_action_deadline_status']==status
+        a=realtime._telemetry_fingerprint(m)
+        m.next_action_deadline_status='other'
+        assert a!=realtime._telemetry_fingerprint(m)
+
+
+def _ack_telemetry(**kwargs):
+    fields = dict(
+        session_id=42, current_state=1, process_type=4, process_state=82,
+        process_phase=5, user_action=None, state_fields={1: [1], 2: [4], 3: [82]},
+        telemetry_fields={21: [5], 30: [4], 28: [29]},
+        seconds_until_next_action=3600, next_action_at=None,
+        next_action_deadline_suppressed=True, next_action_deadline_status="estimate_uncertain",
+    )
+    fields.update(kwargs)
+    return _telemetry(**fields)
+
+
+def test_keg_ingredient_acknowledgment_clears_only_current_prompt():
+    deadline = datetime(2026, 1, 1)
+    device = {"user_action": 4, "process_estimate_remaining": deadline}
+    realtime.overlay_mqtt(device, _ack_telemetry())
+    assert device["user_action"] == 0
+    assert device["action_source"] == "mqtt_process_state"
+    assert device["process_estimate_remaining"] is None
+    assert device["next_action_deadline_status"] == "estimate_uncertain"
+    assert device["process_estimate_remaining_seconds"] == 3600
+    realtime.overlay_mqtt(device, _telemetry(session_id=42, process_type=4,
+        process_state=80, next_action_at=deadline, seconds_until_next_action=3600))
+    assert device["process_estimate_remaining"] == deadline
+    assert "next_action_deadline_suppressed" not in device
+    assert "next_action_deadline_status" not in device
+
+
+def test_keg_ingredient_acknowledgment_guard_preserves_other_prompts():
+    cases = [
+        ({"user_action": 4}, True, 4),
+        ({"user_action": 29}, True, 29),
+        ({"session_id": None}, True, 4),
+        ({"decode_error": "bad"}, True, 4),
+        ({"current_state": 2}, True, 4),
+        ({"process_phase": 6}, True, 4),
+        ({"state_fields": {1: [1], 2: [4], 3: [82], 10: [0]}}, True, 4),
+        ({"telemetry_fields": {21: [5], 30: [4], 28: [4]}}, True, 4),
+        ({"next_action_deadline_status": "action_required"}, True, 4),
+        ({"next_action_deadline_suppressed": False}, True, 4),
+        ({}, False, 4),
+    ]
+    for overrides, include_session, expected in cases:
+        device = {"user_action": 4}
+        realtime.overlay_mqtt(device, _ack_telemetry(**overrides), include_session=include_session)
+        assert device["user_action"] == expected

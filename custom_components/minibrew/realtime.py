@@ -60,6 +60,31 @@ _PROCESS_STATE_ACTIONS = {
 }
 _AUTOMATIC_PROCESS_STATES = {0, 80, 90, 92, 94}
 
+# Observed automatic Craft states in IT-002. A positive wire action always
+# wins. Do not clear REST during setup, unknown states or terminal prompts.
+_CRAFT_AUTOMATIC_CONTEXTS = {
+    (1, 12, 1), (1, 14, 1), (1, 15, 1), (1, 18, 1),
+    (1, 24, 2), (1, 30, 2), (1, 31, 2), (1, 40, 2),
+    (1, 50, 3), (1, 51, 3), (1, 60, 4), (1, 65, 4),
+    (2, 103, 10), (2, 111, 10), (2, 112, 10),
+    (2, 113, 11), (2, 114, 11), (2, 116, 10),
+}
+
+
+def _craft_automatic_no_action(msg):
+    context = (getattr(msg, "process_type", None),
+               getattr(msg, "process_state", None),
+               getattr(msg, "process_phase", None))
+    # Require a decoded status, not merely a default/missing action attribute.
+    fields = getattr(msg, "state_fields", None)
+    return (context in _CRAFT_AUTOMATIC_CONTEXTS
+            and getattr(msg, "session_id", None) is not None
+            and not getattr(msg, "decode_error", None)
+            and getattr(msg, "user_action", None) is None
+            and isinstance(fields, dict) and 10 not in fields
+            and all(key in fields for key in (2, 3)))
+
+
 def _normalize_fingerprint_value(value, *, trim_to_minute=False):
     """Normalize values for stable change detection."""
     if isinstance(value, datetime):
@@ -77,6 +102,10 @@ def _telemetry_fingerprint(msg):
             getattr(msg, attr, None),
             trim_to_minute=(attr == "next_action_at"),
         )
+    attrs["next_action_deadline_suppressed"] = bool(
+        getattr(msg, "next_action_deadline_suppressed", False)
+    )
+    attrs["next_action_deadline_status"] = getattr(msg, "next_action_deadline_status", None)
     attrs["temp_control_power"] = _normalize_fingerprint_value(
         getattr(msg, "temp_control_power", None)
     )
@@ -90,13 +119,36 @@ def _telemetry_fingerprint(msg):
     return tuple(sorted(attrs.items()))
 
 
+def _keg_ingredient_acknowledged(msg):
+    """Do not resurrect Action 4 in the observed acknowledgment frame."""
+    state = getattr(msg, "state_fields", None)
+    log = getattr(msg, "telemetry_fields", None)
+    session = getattr(msg, "session_id", None)
+    return (
+        isinstance(session, int) and session > 0
+        and not getattr(msg, "decode_error", None)
+        and (getattr(msg, "process_type", None),
+             getattr(msg, "process_state", None),
+             getattr(msg, "process_phase", None),
+             getattr(msg, "current_state", None)) == (4, 82, 5, 1)
+        and getattr(msg, "user_action", None) is None
+        and isinstance(state, dict) and 10 not in state
+        and all(state.get(key) == [value] for key, value in ((1, 1), (2, 4), (3, 82)))
+        and isinstance(log, dict) and log.get(21) == [5]
+        and log.get(30) == [4] and log.get(28) == [29]
+        and getattr(msg, "next_action_deadline_status", None) == "estimate_uncertain"
+        and getattr(msg, "next_action_deadline_suppressed", False) is True
+    )
+
+
 def overlay_mqtt(device: dict, telemetry, *, include_session=True) -> None:
     """Overlay live MQTT telemetry onto a REST device dict, in place.
 
     Only non-``None`` telemetry values win, so a missing field never clobbers
     the value from the last REST poll. MQTT action/process context takes priority
     over REST; undefined action codes without recognized context fall back to REST.
-    The MQTT countdown is independent of the current user prompt.
+    The MQTT countdown is independent of the current user prompt. The explicit
+    serving deadline-suppression marker is the exception to the None rule.
     """
     if telemetry is None:
         return
@@ -107,10 +159,13 @@ def overlay_mqtt(device: dict, telemetry, *, include_session=True) -> None:
         if action is not None and action > 0:
             device["user_action"] = action
             device["action_source"] = "mqtt"
+        elif _keg_ingredient_acknowledged(telemetry):
+            device["user_action"] = 0
+            device["action_source"] = "mqtt_process_state"
         elif process_state in _PROCESS_STATE_ACTIONS:
             device["user_action"] = _PROCESS_STATE_ACTIONS[process_state]
             device["action_source"] = "mqtt_process_state"
-        elif process_state in _AUTOMATIC_PROCESS_STATES:
+        elif process_state in _AUTOMATIC_PROCESS_STATES or _craft_automatic_no_action(telemetry):
             device["user_action"] = 0
             device["action_source"] = "mqtt_process_state"
         elif action == 0 and device.get("user_action") is None:
@@ -124,8 +179,26 @@ def overlay_mqtt(device: dict, telemetry, *, include_session=True) -> None:
         value = getattr(telemetry, attr, None)
         if value is not None:
             device[device_key] = value
-            if device_key in {"current_temp", "target_temp", "process_estimate_remaining", "process_type"}:
+            if device_key in {"current_temp", "target_temp", "process_estimate_remaining",
+                              "process_estimate_remaining_seconds", "process_type"}:
                 device.setdefault("_field_sources", {})[device_key] = "mqtt"
+
+    # The merged device is normally rebuilt from REST for each read. Also
+    # clear our derived markers when overlaying a subsequent accepted frame.
+    if include_session:
+        device.pop("next_action_deadline_suppressed", None)
+        device.pop("next_action_deadline_status", None)
+    # Only a current, session-compatible telemetry overlay may clear the REST
+    # deadline. Preserve raw countdown and REST diagnostics elsewhere.
+    if (include_session and getattr(telemetry, "next_action_deadline_suppressed", False)
+            and getattr(telemetry, "session_id", None) is not None
+            and not getattr(telemetry, "decode_error", None)):
+        device["process_estimate_remaining"] = None
+        device["next_action_deadline_suppressed"] = True
+        device["next_action_deadline_status"] = (
+            getattr(telemetry, "next_action_deadline_status", None) or "not_scheduled"
+        )
+        device.setdefault("_field_sources", {})["process_estimate_remaining"] = "mqtt"
 
 
 class MiniBrewRealtimeManager:

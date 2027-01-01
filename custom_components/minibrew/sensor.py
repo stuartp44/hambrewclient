@@ -716,6 +716,8 @@ class _ActionDiagnosticsMixin(_SourceDiagnosticsMixin):
             ),
             "deadline_status": (
                 "provided" if deadline is not None
+                else (device.get("next_action_deadline_status") or "not_scheduled")
+                if device.get("next_action_deadline_suppressed")
                 else "deadline_not_provided"
                 if action_state == "action_required"
                 else "not_provided"
@@ -1560,7 +1562,21 @@ class CraftNextActionDateTimeSensor(_ActionDiagnosticsMixin, CraftSensor):
         current_stage = _current_stage_group(self.coordinator, self.device_id)
         user_action_required = _user_action_required_state(device)
         if current_stage in {"brew_clean_idle", "brew_acid_clean_idle"} and user_action_required != "action_required":
-            return None
+            # The overview bucket includes active brewing and cleaning as well as
+            # idle devices. Do not hide a future action just because no action
+            # is required now. Restrict this exception to a positive countdown
+            # from an accepted MQTT overlay of a known active Craft process.
+            if not (
+                device.get("process_type") in {
+                    ProcessType.PROC_BREWING, ProcessType.PROC_CLEAN_MINIBREW,
+                    ProcessType.PROC_CLEAN_KEG, ProcessType.PROC_ACID_CLEAN_MINIBREW,
+                }
+                and device.get("_field_sources", {}).get("process_type") == "mqtt"
+                and device.get("_field_sources", {}).get("process_estimate_remaining") == "mqtt"
+                and device.get("_field_sources", {}).get("process_estimate_remaining_seconds") == "mqtt"
+                and (device.get("process_estimate_remaining_seconds") or 0) > 0
+            ):
+                return None
 
         return _next_action_state(device.get("process_estimate_remaining"))
 

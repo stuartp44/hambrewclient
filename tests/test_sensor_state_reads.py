@@ -1623,3 +1623,184 @@ def test_it001_conflict_deadline_and_unsubscribe(class_name, monkeypatch):
     assert not listeners
     notify()
     assert entity.async_write_ha_state.call_count == 3
+
+
+def test_it001b_serving_entity_rest_fallback_and_session_transition():
+    deadline = datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc)
+    serial = 'example-keg'
+    rest = dict(serial_number=serial,online=True,process_type=5,process_state=92,
+                active_session=42,user_action=0,process_estimate_remaining=deadline)
+    mqtt = SimpleNamespace(session_id=42,process_type=5,process_state=92,user_action=None,
+                           next_action_at=None,seconds_until_next_action=0,next_action_deadline_suppressed=True)
+    coordinator = _coordinator({'serving':[rest]},telemetry={serial:mqtt})
+    coordinator._session_created_by_id = {42:deadline,43:deadline}
+    entity = _entity('KegNextActionDateTimeSensor',coordinator,serial,'serving')
+    assert entity.native_value is None
+    assert entity.extra_state_attributes['deadline_status'] == 'not_scheduled'
+    assert entity.extra_state_attributes['mqtt_seconds_until_next_action'] == 0
+    assert entity.extra_state_attributes['rest_next_action_at'] == deadline
+    assert rest['process_estimate_remaining'] == deadline
+    # A REST refresh during the same confirmed serving state cannot resurrect the deadline.
+    rest['process_estimate_remaining'] += timedelta(minutes=1)
+    assert entity.native_value is None
+    # A different session must not inherit suppression.
+    rest['active_session'] = 43
+    assert entity.native_value == rest['process_estimate_remaining']
+    # Fresh valid telemetry in the new session restores a real deadline.
+    mqtt.session_id = 43
+    mqtt.next_action_deadline_suppressed = False
+    mqtt.next_action_at = deadline + timedelta(hours=2)
+    mqtt.seconds_until_next_action = 7200
+    assert entity.native_value == mqtt.next_action_at
+    # MQTT expiry/disconnect is represented by absence; normal REST fallback resumes.
+    coordinator.realtime.get_telemetry = lambda serial: None
+    assert entity.native_value == rest['process_estimate_remaining']
+
+
+def test_it001b_publication_stable_with_suppressed_deadline(monkeypatch):
+    serial = 'example-keg'
+    deadline = datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc)
+    rest = dict(serial_number=serial,online=True,process_type=5,process_state=92,
+                active_session=42,user_action=0,process_estimate_remaining=deadline)
+    mqtt = SimpleNamespace(session_id=42,process_type=5,process_state=92,user_action=None,
+                           next_action_at=None,seconds_until_next_action=0,next_action_deadline_suppressed=True)
+    coordinator = _coordinator({'serving':[rest]},telemetry={serial:mqtt})
+    coordinator._session_created_by_id[42]=deadline
+    entity = _entity('KegNextActionDateTimeSensor',coordinator,serial,'serving')
+    entity.async_on_remove=Mock(); entity.async_write_ha_state=Mock()
+    coordinator.async_add_listener=Mock(return_value=Mock())
+    clock=[0.0]
+    monkeypatch.setitem(sensor._ActionDiagnosticsMixin.extra_state_attributes.fget.__globals__,'monotonic',lambda:clock[0])
+    asyncio.run(entity.async_added_to_hass())
+    callback=coordinator.async_add_listener.call_args.args[0]
+    for t in range(1800):
+        clock[0]=t
+        mqtt.device_timestamp=deadline+timedelta(seconds=t)
+        callback()
+    assert entity.async_write_ha_state.call_count==1
+    assert entity.native_value is None
+    mqtt.next_action_deadline_suppressed=False
+    mqtt.next_action_at=deadline+timedelta(hours=1)
+    mqtt.seconds_until_next_action=3600
+    callback()
+    assert entity.async_write_ha_state.call_count==2
+
+
+@pytest.mark.parametrize("group,process_type,process_state", [
+    ("brew_clean_idle", 1, 24),
+    ("brew_clean_idle", 1, 50),
+    ("brew_clean_idle", 2, 111),
+    ("brew_clean_idle", 3, 14),
+    ("brew_acid_clean_idle", 6, 119),
+])
+def test_active_craft_overview_bucket_keeps_positive_mqtt_deadline(group, process_type, process_state):
+    when = datetime(2026, 1, 1, 12, 30, 30, tzinfo=timezone.utc)
+    device = {"serial_number": "craft", "online": True, "active_session": 42,
+              "process_type": process_type, "user_action": 0, "process_estimate_remaining": None}
+    mqtt = SimpleNamespace(session_id=42, process_type=process_type, process_state=process_state,
+                           user_action=None, next_action_at=when, seconds_until_next_action=12653,
+                           current_temperature=28.4, next_user_action=11)
+    coordinator = _coordinator({group: [device]}, telemetry={"craft": mqtt})
+    coordinator._session_created_by_id[42] = when
+    entity = _entity("CraftNextActionDateTimeSensor", coordinator, "craft", group)
+    assert entity.native_value == when.replace(second=0)
+    assert entity.extra_state_attributes["data_source"] == "mqtt"
+    assert entity.extra_state_attributes["deadline_status"] == "provided"
+    assert _entity("CraftUserActionRequiredSensor", coordinator, "craft", group).native_value == "no_action_required"
+
+
+@pytest.mark.parametrize("case", ["zero", "missing", "idle", "mismatch", "stale", "rest_only_deadline", "rest_only_type", "rest_only_countdown"])
+def test_craft_deadline_exception_does_not_restore_unverified_deadline(case):
+    when = datetime(2026, 1, 1, 12, 30, 30, tzinfo=timezone.utc)
+    device = {"serial_number": "craft", "online": True, "active_session": 42,
+              "process_type": 1, "user_action": 0, "process_estimate_remaining": None}
+    mqtt = SimpleNamespace(session_id=42, process_type=1, process_state=24,
+                           user_action=None, next_action_at=when, seconds_until_next_action=12653)
+    coordinator = _coordinator({"brew_clean_idle": [device]}, telemetry={"craft": mqtt})
+    coordinator._session_created_by_id[42] = when
+    if case == "zero": mqtt.seconds_until_next_action = 0
+    if case == "missing": mqtt.seconds_until_next_action = None
+    if case == "idle": device["process_type"] = mqtt.process_type = 0
+    if case == "mismatch": mqtt.session_id = 43
+    if case == "stale": coordinator.realtime.get_telemetry = lambda serial: None
+    if case == "rest_only_deadline":
+        mqtt.next_action_at = None
+        device["process_estimate_remaining"] = when
+    if case == "rest_only_type": mqtt.process_type = None
+    if case == "rest_only_countdown":
+        mqtt.seconds_until_next_action = None
+        device["process_estimate_remaining_seconds"] = 12653
+    entity = _entity("CraftNextActionDateTimeSensor", coordinator, "craft", "brew_clean_idle")
+    assert entity.native_value is None
+
+
+def test_craft_future_deadline_publication_not_suppressed_by_pr45():
+    when = datetime(2026, 1, 1, 12, 30, 30, tzinfo=timezone.utc)
+    device = {"serial_number": "craft", "online": True, "active_session": 42,
+              "process_type": 1, "user_action": 0, "process_estimate_remaining": None}
+    mqtt = SimpleNamespace(session_id=42, process_type=1, process_state=24,
+                           user_action=None, next_action_at=when, seconds_until_next_action=12653)
+    coordinator = _coordinator({"brew_clean_idle": [device]}, telemetry={"craft": mqtt})
+    coordinator._session_created_by_id[42] = when
+    entity = _entity("CraftNextActionDateTimeSensor", coordinator, "craft", "brew_clean_idle")
+    entity._last_action_publication = None
+    entity.async_write_ha_state = Mock()
+    entity._async_publish_action_state()
+    assert entity.async_write_ha_state.call_count == 1
+    mqtt.seconds_until_next_action -= 1
+    entity._async_publish_action_state()
+    assert entity.async_write_ha_state.call_count == 1
+    mqtt.next_action_at += timedelta(minutes=1)
+    entity._async_publish_action_state()
+    assert entity.async_write_ha_state.call_count == 2
+    coordinator.realtime.get_telemetry = lambda serial: None
+    entity._async_publish_action_state()
+    assert entity.native_value is None
+    assert entity.async_write_ha_state.call_count == 3
+
+
+@pytest.mark.parametrize('status,action,state', [('action_required',19,17),('action_required',67,60),
+    ('action_required',37,108),('estimate_uncertain',None,60)])
+def test_craft_zero_deadline_preserves_action_and_stable_publication(monkeypatch,status,action,state):
+    when=datetime(2026,12,28,18,0,tzinfo=timezone.utc)
+    ptype=2 if state==108 else 0 if state==0 else 1
+    phase=10 if state==108 else 0 if state==0 else 1 if state==17 else 4
+    rest=dict(serial_number='craft',online=True,process_type=ptype,active_session=42,
+              user_action=0,process_estimate_remaining=when)
+    mqtt=SimpleNamespace(session_id=42,process_type=ptype,process_state=state,process_phase=phase,
+        state_fields={2:[ptype],3:[state]},user_action=action,next_action_at=None,
+        seconds_until_next_action=0,next_action_deadline_suppressed=True,next_action_deadline_status=status)
+    coord=_coordinator({'brew_clean_idle':[rest]},telemetry={'craft':mqtt})
+    coord._session_created_by_id[42]=when
+    entity=_entity('CraftNextActionDateTimeSensor',coord,'craft','brew_clean_idle')
+    assert entity.native_value is None
+    assert entity.extra_state_attributes['deadline_status']==status
+    required=_entity('CraftUserActionRequiredSensor',coord,'craft','brew_clean_idle')
+    assert required.native_value==('action_required' if action else 'no_action_required')
+    entity._last_action_publication=None;entity.async_write_ha_state=Mock()
+    clock=[0.0]
+    monkeypatch.setitem(sensor._ActionDiagnosticsMixin.extra_state_attributes.fget.__globals__,'monotonic',lambda:clock[0])
+    for t in range(180):
+        clock[0]=t;mqtt.device_timestamp=when+timedelta(seconds=t)
+        entity._async_publish_action_state()
+    assert entity.async_write_ha_state.call_count==1
+    if state!=0:
+        mqtt.next_action_at=when+timedelta(hours=1);mqtt.seconds_until_next_action=3600
+        mqtt.next_action_deadline_suppressed=False;mqtt.next_action_deadline_status=None
+        entity._async_publish_action_state()
+        assert entity.native_value==mqtt.next_action_at
+        assert entity.async_write_ha_state.call_count==2
+
+
+def test_idle_previous_session_does_not_override_rest():
+    when=datetime(2026,12,28,18,0,tzinfo=timezone.utc)
+    rest=dict(serial_number='craft',online=True,process_type=0,active_session=None,
+              user_action=0,process_estimate_remaining=when)
+    mqtt=SimpleNamespace(session_id=42,process_type=0,process_state=0,process_phase=0,
+        user_action=12,next_action_at=None,seconds_until_next_action=0,
+        next_action_deadline_suppressed=True,next_action_deadline_status='action_required')
+    coord=_coordinator({'brew_clean_idle':[rest]},telemetry={'craft':mqtt})
+    merged=coord.get_merged_device('craft','brew_clean_idle')
+    assert merged['user_action']==0
+    assert not merged.get('next_action_deadline_suppressed')
+    assert _entity('CraftNextActionDateTimeSensor',coord,'craft','brew_clean_idle').native_value is None
